@@ -7,6 +7,11 @@
   instead of SipHash.
 - IOCP: an edge-triggered mode is rejected with `ErrorKind::Unsupported` instead of
   `InvalidInput`, as on the poll and event ports backends.
+- epoll: a notified or timed-out wait no longer reads the eventfd, every notification
+  is a new edge; a notification resets the counter only when it is full.
+- epoll: the timer is armed only for a new deadline. A wait with a zero timeout keeps
+  it and only a wait without a deadline disarms it, so a `wait_deadline` repeated for
+  the same deadline makes no `timerfd_settime` call.
 
 # Version 4.3.0
 
