@@ -793,6 +793,37 @@ impl Poller {
         self.poller.delete(source.source())
     }
 
+    /// Removes a file descriptor or socket that is closed before the next wait.
+    ///
+    /// Behaves like [`delete()`][`Poller::delete()`], including the
+    /// [`std::io::ErrorKind::NotFound`] guarantee. On kqueue, closing a descriptor removes
+    /// its filters and pending events, so this method only forgets the source and drops
+    /// its [deferred][`Poller::modify_deferred()`] changes, without a system call. Other
+    /// backends delete the registration as [`delete()`][`Poller::delete()`] does.
+    ///
+    /// The source must be closed before the next [`wait()`][`Poller::wait()`]. Until then
+    /// kqueue may still report events for it with its old key. Adding the source again is
+    /// allowed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ntex_polling::{Event, Poller};
+    /// use std::net::TcpListener;
+    ///
+    /// let socket = TcpListener::bind("127.0.0.1:0")?;
+    /// socket.set_nonblocking(true)?;
+    ///
+    /// let poller = Poller::new()?;
+    /// unsafe { poller.add(&socket, Event::readable(7))?; }
+    /// poller.delete_before_close(&socket)?;
+    /// drop(socket);
+    /// # std::io::Result::Ok(())
+    /// ```
+    pub fn delete_before_close(&self, source: impl AsSource) -> io::Result<()> {
+        self.poller.delete_before_close(source.source())
+    }
+
     /// Waits for at least one I/O event and returns the number of new events.
     ///
     /// New events will be appended to `events`, which grows if it has no room for them. If

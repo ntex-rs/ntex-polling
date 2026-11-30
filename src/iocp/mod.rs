@@ -314,6 +314,12 @@ impl Poller {
         self.modify(socket, interest, mode)
     }
 
+    /// Deletes a source that is closed before the next wait, same as `delete`.
+    #[inline]
+    pub(super) fn delete_before_close(&self, socket: BorrowedSocket<'_>) -> io::Result<()> {
+        self.delete(socket)
+    }
+
     /// Delete a source from the poller.
     pub(super) fn delete(&self, socket: BorrowedSocket<'_>) -> io::Result<()> {
         #[cfg(feature = "tracing")]

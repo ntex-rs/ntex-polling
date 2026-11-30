@@ -171,6 +171,15 @@ impl Poller {
         self.modify(fd, ev, mode)
     }
 
+    /// Deletes a file descriptor that is closed before the next wait.
+    ///
+    /// The registration is deleted as usual, epoll keeps it while a duplicate of the
+    /// descriptor is open.
+    #[inline]
+    pub fn delete_before_close(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        self.delete(fd)
+    }
+
     /// Deletes a file descriptor.
     #[cfg_attr(not(feature = "tracing"), inline(always))]
     pub fn delete(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
