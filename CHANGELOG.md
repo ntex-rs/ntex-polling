@@ -5,6 +5,8 @@
   close removes its filters. Other backends delete it as `delete` does.
 - kqueue: hash registered sources and deferred changes with a multiplicative hash
   instead of SipHash.
+- IOCP: an edge-triggered mode is rejected with `ErrorKind::Unsupported` instead of
+  `InvalidInput`, as on the poll and event ports backends.
 
 # Version 4.3.0
 
