@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -25,7 +26,7 @@ pub struct Poller {
     /// List of sources currently registered in this poller.
     ///
     /// This is used to make sure the same source is not registered twice.
-    sources: RefCell<HashSet<SourceId>>,
+    sources: RefCell<HashSet<SourceId, IdHash>>,
 
     /// Notification pipe for waking up the poller.
     ///
@@ -59,7 +60,62 @@ impl std::fmt::Debug for Changes {
 struct PendingChanges {
     changes: Changes,
     /// Index of each fd's Read-then-Write pair in `changes`.
-    index: HashMap<RawFd, usize>,
+    index: HashMap<RawFd, usize, IdHash>,
+}
+
+/// Hashing for source ids and descriptors.
+///
+/// The keys are small integers assigned by the kernel, so a multiplicative hash
+/// is enough. `RandomState` (SipHash) was the largest cost of registering,
+/// modifying and deleting a source.
+type IdHash = BuildHasherDefault<IdHasher>;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+/// Multiplier of rustc-hash v2.
+const ID_HASH_K: u64 = 0xf135_7aea_2e62_a9c5;
+
+impl IdHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = self.0.wrapping_add(word).wrapping_mul(ID_HASH_K);
+    }
+}
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.add(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The table takes the bucket from the low bits and the tag from the
+        // high bits, the product is best mixed in the middle.
+        self.0.rotate_left(26)
+    }
 }
 
 impl PendingChanges {
@@ -104,7 +160,7 @@ impl Poller {
 
         let poller = Poller {
             kqueue_fd: Arc::new(kqueue_fd),
-            sources: RefCell::new(HashSet::new()),
+            sources: RefCell::new(HashSet::default()),
             notify: notify::Notify::new()?,
             pending: RefCell::new(PendingChanges::default()),
             submit: RefCell::new(Changes::default()),
@@ -292,6 +348,27 @@ impl Poller {
         self.modify(fd, Event::none(0), PollMode::Oneshot)?;
 
         self.remove_source(SourceId::Fd(fd.as_raw_fd()))
+    }
+
+    /// Deletes a file descriptor that is closed before the next wait.
+    ///
+    /// Closing a descriptor removes its filters, so only the source and its queued changes
+    /// are dropped, without a system call.
+    pub fn delete_before_close(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        #[cfg(feature = "tracing")]
+        let span = tracing::trace_span!(
+            "delete_before_close",
+            kqueue_fd = ?self.kqueue_fd.as_raw_fd(),
+            ?fd,
+        );
+        #[cfg(feature = "tracing")]
+        let _enter = span.enter();
+
+        self.remove_source(SourceId::Fd(fd.as_raw_fd()))?;
+        // A queued change would otherwise be applied to the closed descriptor, or to a new
+        // one that reuses its number.
+        self.pending.borrow_mut().remove(fd.as_raw_fd());
+        Ok(())
     }
 
     /// Waits for I/O events with an optional deadline.
@@ -779,6 +856,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     #[test]
     fn deferred_changes_coalesce_and_keep_last_interest() -> io::Result<()> {
@@ -881,6 +959,72 @@ mod tests {
         peer.write_all(b"ready")?;
         poller.wait_deadline(&mut events, Some(Instant::now()))?;
         assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(4)]);
+        poller.delete(socket.as_fd())?;
+        Ok(())
+    }
+
+    /// STATEMENT: `delete_before_close` forgets the source without a system call, leaving its
+    /// filters to the close.
+    ///
+    /// HOW:
+    /// - Register a socket for a readable oneshot event, then call `delete_before_close`
+    ///   without closing it.
+    /// - Check that `modify` and a second `delete_before_close` fail with `NotFound`.
+    /// - Write from the peer and confirm the event is still reported with the old key, so
+    ///   the kernel filter was not deleted.
+    #[test]
+    fn delete_before_close_leaves_filters_to_close() -> io::Result<()> {
+        let poller = Poller::new()?;
+        let (socket, mut peer) = UnixStream::pair()?;
+        unsafe { poller.add(socket.as_raw_fd(), Event::readable(1), PollMode::Oneshot)? };
+        poller.delete_before_close(socket.as_fd())?;
+        for result in [
+            poller.modify(socket.as_fd(), Event::readable(2), PollMode::Oneshot),
+            poller.delete_before_close(socket.as_fd()),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+
+        peer.write_all(b"ready")?;
+        let mut events = Events::with_capacity(16);
+        poller.wait_deadline(&mut events, Some(Instant::now() + Duration::from_secs(1)))?;
+        assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(1)]);
+        Ok(())
+    }
+
+    /// STATEMENT: Closing a source after `delete_before_close` reports nothing for it, and its
+    /// descriptor number can be registered again.
+    ///
+    /// HOW:
+    /// - Register a socket for readable events, make it readable, and queue a deferred
+    ///   writable change.
+    /// - Call `delete_before_close`, then close the descriptor by `dup2`-ing a fresh writable
+    ///   socket onto the same number.
+    /// - Wait and confirm no event: the triggered readable event went with the close and the
+    ///   queued writable change was not applied to the new socket.
+    /// - Add the number again and confirm it reports the new socket's events.
+    #[test]
+    fn closed_after_delete_before_close_reports_nothing() -> io::Result<()> {
+        let poller = Poller::new()?;
+        let (socket, mut old_peer) = UnixStream::pair()?;
+        let mut socket = OwnedFd::from(socket);
+        let raw = socket.as_raw_fd();
+        unsafe { poller.add(raw, Event::readable(1), PollMode::Oneshot)? };
+        old_peer.write_all(b"ready")?;
+        poller.modify_deferred(socket.as_fd(), Event::writable(2), PollMode::Oneshot)?;
+        poller.delete_before_close(socket.as_fd())?;
+
+        let (replacement, mut peer) = UnixStream::pair()?;
+        rustix::io::dup2(&replacement, &mut socket)?;
+        assert_eq!(socket.as_raw_fd(), raw);
+        let mut events = Events::with_capacity(16);
+        poller.wait_deadline(&mut events, Some(Instant::now()))?;
+        assert_eq!(events.iter().collect::<Vec<_>>(), []);
+
+        unsafe { poller.add(raw, Event::readable(3), PollMode::Oneshot)? };
+        peer.write_all(b"ready")?;
+        poller.wait_deadline(&mut events, Some(Instant::now() + Duration::from_secs(1)))?;
+        assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(3)]);
         poller.delete(socket.as_fd())?;
         Ok(())
     }

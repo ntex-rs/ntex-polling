@@ -97,6 +97,12 @@ impl Poller {
         self.modify(fd, ev, mode)
     }
 
+    /// Deletes a file descriptor that is closed before the next wait, same as `delete`.
+    #[inline]
+    pub fn delete_before_close(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        self.delete(fd)
+    }
+
     /// Deletes a file descriptor.
     pub fn delete(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
         #[cfg(feature = "tracing")]

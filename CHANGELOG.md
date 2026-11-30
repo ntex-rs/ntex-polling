@@ -1,4 +1,10 @@
-# Unreleased
+# Version 4.4.0
+
+- Add `Poller::delete_before_close` for a source that is closed before the next wait.
+  On kqueue it forgets the source and its deferred changes without a system call, the
+  close removes its filters. Other backends delete it as `delete` does.
+- kqueue: hash registered sources and deferred changes with a multiplicative hash
+  instead of SipHash.
 
 # Version 4.3.0
 
