@@ -213,8 +213,7 @@ impl Poller {
 
         // We don't support edge-triggered events.
         if matches!(mode, PollMode::Edge | PollMode::EdgeOneshot) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(crate::unsupported_error(
                 "edge-triggered events are not supported",
             ));
         }
@@ -278,8 +277,7 @@ impl Poller {
 
         // We don't support edge-triggered events.
         if matches!(mode, PollMode::Edge | PollMode::EdgeOneshot) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(crate::unsupported_error(
                 "edge-triggered events are not supported",
             ));
         }
@@ -366,8 +364,7 @@ impl Poller {
 
         // We don't support edge-triggered events.
         if matches!(mode, PollMode::Edge | PollMode::EdgeOneshot) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(crate::unsupported_error(
                 "edge-triggered events are not supported",
             ));
         }
@@ -423,8 +420,7 @@ impl Poller {
 
         // We don't support edge-triggered events.
         if matches!(mode, PollMode::Edge | PollMode::EdgeOneshot) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(crate::unsupported_error(
                 "edge-triggered events are not supported",
             ));
         }

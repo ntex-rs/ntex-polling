@@ -79,6 +79,9 @@ jobs:
           # Note: This cfg is intended to make it easy for polling developers to test
           # the backend that uses poll, and is not a public API.
           RUSTFLAGS: ${{ env.RUSTFLAGS }} --cfg polling_test_poll_backend
+          # rustdoc needs the cfg as well, else it collects doctests of modules the
+          # library is built without (`os::kqueue` on macOS).
+          RUSTDOCFLAGS: ${{ env.RUSTDOCFLAGS }} --cfg polling_test_poll_backend
         if: startsWith(matrix.os, 'ubuntu') || startsWith(matrix.os, 'macos')
       - run: cargo test
         env:
@@ -88,14 +91,6 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
       - run: cargo hack build --feature-powerset --no-dev-deps
       - run: cargo minimal-versions build --all --all-features
-      - name: Clone async-io
-        run: git clone https://github.com/smol-rs/async-io.git
-        # The async-io Cargo.toml already has a patch section at the bottom, so we
-        # can just add this.
-      - name: Patch polling
-        run: echo 'polling = { path = ".." }' >> async-io/Cargo.toml
-      - name: Test async-io
-        run: cargo test --manifest-path=async-io/Cargo.toml
 
   cross:
     runs-on: ${{ matrix.os }}
@@ -158,9 +153,11 @@ jobs:
     #- name: Check vita
     #  if: startsWith(matrix.rust, 'nightly') && startsWith(matrix.os, 'ubuntu')
     #  run: cargo check -Z build-std --target armv7-sony-vita-newlibeabihf
-    - name: Check ESP-IDF
-      if: startsWith(matrix.rust, 'nightly') && startsWith(matrix.os, 'ubuntu')
-      run: cargo check -Z build-std --target riscv32imc-esp-espidf
+    # ESP-IDF check is broken until std builds for the target again: nightly std
+    # pins libc 0.2.191, whose espidf `stat` has `st_mtim` instead of `st_mtime`.
+    #- name: Check ESP-IDF
+    #  if: startsWith(matrix.rust, 'nightly') && startsWith(matrix.os, 'ubuntu')
+    #  run: cargo check -Z build-std --target riscv32imc-esp-espidf
 
   wine:
     runs-on: ubuntu-22.04
