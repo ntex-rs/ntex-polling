@@ -18,6 +18,8 @@ use rustix::buffer::spare_capacity;
 use rustix::event::{epoll, Timespec};
 use rustix::fd::OwnedFd;
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+#[cfg(not(target_os = "redox"))]
+use rustix::io::Errno;
 use rustix::io::{fcntl_getfd, fcntl_setfd, read, write, FdFlags};
 use rustix::pipe::{pipe, pipe_with, PipeFlags};
 
@@ -38,15 +40,19 @@ pub struct Poller {
     #[cfg(not(target_os = "redox"))]
     timer_fd: Option<OwnedFd>,
 
-    /// Whether the timerfd may be armed by a previous wait.
+    /// Deadline the timerfd is armed for, `None` if it is disarmed.
+    ///
+    /// The timer stays armed after a wait. It expires at or after the deadline,
+    /// so a later wait for the same deadline keeps it.
     #[cfg(not(target_os = "redox"))]
-    timer_armed: Cell<bool>,
+    timer_deadline: Cell<Option<Instant>>,
 }
 
 /// Polling mode of the notifier.
 ///
-/// An edge-triggered notifier stays armed, so a wait only reads it after it
-/// fired and never re-arms it. Redox keeps the oneshot registration.
+/// An edge-triggered notifier stays armed, so a wait never re-arms it and only
+/// drains a notification pipe after it fired. Redox keeps the oneshot
+/// registration.
 #[cfg(not(target_os = "redox"))]
 const NOTIFIER_MODE: PollMode = PollMode::Edge;
 #[cfg(target_os = "redox")]
@@ -75,7 +81,7 @@ impl Poller {
             #[cfg(not(target_os = "redox"))]
             timer_fd,
             #[cfg(not(target_os = "redox"))]
-            timer_armed: Cell::new(false),
+            timer_deadline: Cell::new(None),
         };
 
         unsafe {
@@ -211,25 +217,30 @@ impl Poller {
         let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
         // Only a positive timeout needs the timer, a zero timeout is passed to
-        // epoll directly.
+        // epoll directly. The timer is armed only for a new deadline: armed for
+        // this one, it has not expired yet. A zero timeout keeps it, a timer
+        // that expires meanwhile is reported with the notifier key. Waits
+        // without a deadline disarm it.
         #[cfg(not(target_os = "redox"))]
-        let timer_fd = match (&self.timer_fd, timeout) {
-            (Some(timer_fd), Some(t)) if !t.is_zero() => {
-                let mut it_value = TS_ZERO;
-                it_value.tv_sec = t.as_secs() as _;
-                it_value.tv_nsec = t.subsec_nanos() as _;
-                set_timer(timer_fd, it_value)?;
-                self.timer_armed.set(true);
+        let timer_fd = match (&self.timer_fd, deadline, timeout) {
+            (Some(timer_fd), Some(deadline), Some(t)) if !t.is_zero() => {
+                if self.timer_deadline.get() != Some(deadline) {
+                    let mut it_value = TS_ZERO;
+                    it_value.tv_sec = t.as_secs() as _;
+                    it_value.tv_nsec = t.subsec_nanos() as _;
+                    set_timer(timer_fd, it_value)?;
+                    self.timer_deadline.set(Some(deadline));
+                }
                 Some(timer_fd)
             }
-            (Some(timer_fd), _) => {
+            (Some(timer_fd), None, _) => {
                 // A timer left armed by a previous wait would wake this one up.
-                if self.timer_armed.replace(false) {
+                if self.timer_deadline.take().is_some() {
                     set_timer(timer_fd, TS_ZERO)?;
                 }
                 None
             }
-            (None, _) => None,
+            _ => None,
         };
 
         #[cfg(target_os = "redox")]
@@ -256,14 +267,16 @@ impl Poller {
             "new events",
         );
 
-        // Clear the notification, if received. The notifier is edge-triggered
-        // and stays armed. Each notification is a new edge, so one arriving
-        // after it is cleared is never lost.
+        // Drain the notification pipe, if notified. The notifier is
+        // edge-triggered and stays armed. Each notification is a new edge, so
+        // one arriving after it is drained is never lost. The eventfd is not
+        // read, see `Notifier::notify`.
         #[cfg(not(target_os = "redox"))]
-        if events
-            .list
-            .iter()
-            .any(|ev| ev.data.u64() == crate::NOTIFY_KEY as u64)
+        if matches!(*self.notifier, Notifier::Pipe { .. })
+            && events
+                .list
+                .iter()
+                .any(|ev| ev.data.u64() == crate::NOTIFY_KEY as u64)
         {
             self.notifier.clear();
         }
@@ -343,6 +356,9 @@ const TS_ZERO: Timespec = unsafe { std::mem::transmute([0u8; std::mem::size_of::
 #[cfg(not(target_os = "redox"))]
 #[allow(clippy::needless_update)]
 fn set_timer(timer_fd: &OwnedFd, it_value: Timespec) -> io::Result<()> {
+    #[cfg(test)]
+    tests::TIMER_SETS.with(|sets| sets.set(sets.get() + 1));
+
     let new_val = Itimerspec {
         it_interval: TS_ZERO,
         it_value,
@@ -570,10 +586,16 @@ impl Notifier {
     /// Notify the poller.
     fn notify(&self) {
         match self {
+            // Every eventfd write wakes epoll, a new edge even if the counter is
+            // not zero, so the poller never reads it. A write fails only when the
+            // counter would overflow, then it is reset and written again.
             #[cfg(not(target_os = "redox"))]
             Self::EventFd(fd) => {
                 let buf: [u8; 8] = 1u64.to_ne_bytes();
-                let _ = write(fd, &buf);
+                if write(fd, &buf) == Err(Errno::AGAIN) {
+                    self.clear();
+                    let _ = write(fd, &buf);
+                }
             }
 
             Self::Pipe { write_pipe, .. } => {
@@ -582,7 +604,7 @@ impl Notifier {
         }
     }
 
-    /// Clear the notification.
+    /// Clear the notification, resets the eventfd counter.
     fn clear(&self) {
         match self {
             #[cfg(not(target_os = "redox"))]
@@ -593,5 +615,163 @@ impl Notifier {
 
             Self::Pipe { read_pipe, .. } => while read(read_pipe, &mut [0u8; 1024]).is_ok() {},
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "redox")))]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// Number of `timerfd_settime` calls on this thread.
+        pub(super) static TIMER_SETS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Waits for `deadline` after a notification, the wait arms the timer and
+    /// returns at once.
+    fn interrupted_wait(poller: &Poller, events: &mut Events, deadline: Instant) -> io::Result<()> {
+        poller.waker().notify()?;
+        poller.wait_deadline(events, Some(deadline))
+    }
+
+    /// STATEMENT: Waits for the deadline the timer is armed for, and zero timeout waits, keep
+    /// the timer, and it still ends the wait at the deadline.
+    ///
+    /// HOW:
+    /// - Arm the timer with a wait for a deadline 200 ms ahead, ended early by a notification.
+    /// - Wait with a zero timeout, then wait for the same deadline without a notification.
+    /// - Confirm the timer was set once and the last wait returned at the deadline, not before.
+    #[test]
+    fn wait_for_the_armed_deadline_keeps_the_timer() -> io::Result<()> {
+        let poller = Poller::new()?;
+        let mut events = Events::with_capacity(8);
+        let sets = TIMER_SETS.with(Cell::get);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        interrupted_wait(&poller, &mut events, deadline)?;
+        poller.wait_deadline(&mut events, Some(Instant::now()))?;
+        poller.wait_deadline(&mut events, Some(deadline))?;
+
+        let now = Instant::now();
+        assert!(now >= deadline);
+        assert!(now < deadline + Duration::from_secs(5));
+        assert_eq!(TIMER_SETS.with(Cell::get) - sets, 1);
+        Ok(())
+    }
+
+    /// STATEMENT: A wait without a deadline disarms a timer armed by an earlier wait, also
+    /// after a zero timeout wait kept it.
+    ///
+    /// HOW:
+    /// - Arm the timer for 50 ms with a wait ended early by a notification, then wait with a
+    ///   zero timeout.
+    /// - Wait without a deadline while another thread notifies after 300 ms.
+    /// - Confirm the wait returned after the notification, not when the timer would expire.
+    #[test]
+    fn wait_without_deadline_disarms_the_timer() -> io::Result<()> {
+        let poller = Poller::new()?;
+        let mut events = Events::with_capacity(8);
+        interrupted_wait(
+            &poller,
+            &mut events,
+            Instant::now() + Duration::from_millis(50),
+        )?;
+        poller.wait_deadline(&mut events, Some(Instant::now()))?;
+
+        let waker = poller.waker();
+        let start = Instant::now();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            waker.notify()
+        });
+        poller.wait_deadline(&mut events, None)?;
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        notifier.join().unwrap()
+    }
+
+    /// STATEMENT: A wait for a later deadline re-arms the timer, the timer armed for an earlier
+    /// deadline does not end it early.
+    ///
+    /// HOW:
+    /// - Arm the timer for 50 ms with a wait ended early by a notification.
+    /// - Wait for a deadline 300 ms ahead and confirm it returns at that deadline, not before.
+    #[test]
+    fn wait_for_a_later_deadline_rearms_the_timer() -> io::Result<()> {
+        let poller = Poller::new()?;
+        let mut events = Events::with_capacity(8);
+        interrupted_wait(
+            &poller,
+            &mut events,
+            Instant::now() + Duration::from_millis(50),
+        )?;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        poller.wait_deadline(&mut events, Some(deadline))?;
+        assert!(Instant::now() >= deadline);
+        Ok(())
+    }
+
+    #[cfg(not(polling_test_epoll_pipe))]
+    fn notifier_fd(poller: &Poller) -> &OwnedFd {
+        match &*poller.notifier {
+            Notifier::EventFd(fd) => fd,
+            Notifier::Pipe { .. } => panic!("eventfd is not available"),
+        }
+    }
+
+    #[cfg(not(polling_test_epoll_pipe))]
+    fn counter(fd: &OwnedFd) -> io::Result<u64> {
+        let mut buf = [0u8; 8];
+        read(fd, &mut buf)?;
+        Ok(u64::from_ne_bytes(buf))
+    }
+
+    /// STATEMENT: Each notification wakes the poller although waits never read the eventfd,
+    /// and a wait without a notification is not woken by an earlier one.
+    ///
+    /// HOW:
+    /// - Notify and wait twice, each wait returns long before its 10 s deadline.
+    /// - Wait 50 ms without a notification and confirm it times out.
+    /// - Read the eventfd counter directly and confirm it still holds both notifications.
+    #[test]
+    #[cfg(not(polling_test_epoll_pipe))]
+    fn notifications_wake_without_reading_eventfd() -> io::Result<()> {
+        let poller = Poller::new()?;
+        let mut events = Events::with_capacity(8);
+        for _ in 0..2 {
+            poller.waker().notify()?;
+            let start = Instant::now();
+            poller.wait_deadline(&mut events, Some(start + Duration::from_secs(10)))?;
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+
+        let start = Instant::now();
+        poller.wait_deadline(&mut events, Some(start + Duration::from_millis(50)))?;
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert_eq!(counter(notifier_fd(&poller))?, 2);
+        Ok(())
+    }
+
+    /// STATEMENT: A notification wakes the poller when the eventfd counter is full.
+    ///
+    /// HOW:
+    /// - Write the largest value the eventfd accepts and consume the wakeup of that write
+    ///   with a zero wait; a further write fails with `EAGAIN`.
+    /// - Notify and confirm a wait with a 10 s deadline returns within 5 s.
+    /// - Read the counter directly and confirm the notification reset it to 1.
+    #[test]
+    #[cfg(not(polling_test_epoll_pipe))]
+    fn notification_resets_full_eventfd_counter() -> io::Result<()> {
+        let poller = Poller::new()?;
+        let fd = notifier_fd(&poller);
+        write(fd, &(u64::MAX - 1).to_ne_bytes())?;
+        let mut events = Events::with_capacity(8);
+        poller.wait_deadline(&mut events, Some(Instant::now()))?;
+        assert_eq!(write(fd, &1u64.to_ne_bytes()), Err(Errno::AGAIN));
+
+        poller.waker().notify()?;
+        let start = Instant::now();
+        poller.wait_deadline(&mut events, Some(start + Duration::from_secs(10)))?;
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(counter(fd)?, 1);
+        Ok(())
     }
 }
