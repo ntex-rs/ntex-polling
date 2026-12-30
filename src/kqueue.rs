@@ -794,6 +794,16 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
+    /// Moves a socket to a free descriptor number from `min` on, so that a test can replace it
+    /// with `dup2`.
+    ///
+    /// `dup2` is not atomic on NetBSD. It can close a descriptor that another thread opened
+    /// under the same number in the meantime. Other tests only get low numbers, tests that use
+    /// this need a different `min` each.
+    fn high_fd(socket: UnixStream, min: RawFd) -> io::Result<OwnedFd> {
+        Ok(rustix::io::fcntl_dupfd_cloexec(socket, min)?)
+    }
+
     #[test]
     fn deferred_changes_coalesce_and_keep_last_interest() -> io::Result<()> {
         let poller = Poller::new()?;
@@ -865,7 +875,7 @@ mod tests {
     fn deleted_fd_can_be_reused_with_deferred_changes() -> io::Result<()> {
         let poller = Poller::new()?;
         let (socket, _old_peer) = UnixStream::pair()?;
-        let mut socket = OwnedFd::from(socket);
+        let mut socket = high_fd(socket, 100)?;
         let raw = socket.as_raw_fd();
         unsafe { poller.add(raw, Event::none(0), PollMode::Oneshot)? };
         poller.modify_deferred(socket.as_fd(), Event::readable(1), PollMode::Oneshot)?;
@@ -881,7 +891,6 @@ mod tests {
         );
 
         let (replacement, mut peer) = UnixStream::pair()?;
-        // Deterministically reuse the descriptor without racing other tests' allocations.
         rustix::io::dup2(&replacement, &mut socket)?;
         assert_eq!(socket.as_raw_fd(), raw);
         unsafe { poller.add(raw, Event::none(2), PollMode::Oneshot)? };
@@ -943,7 +952,7 @@ mod tests {
     fn closed_after_delete_before_close_reports_nothing() -> io::Result<()> {
         let poller = Poller::new()?;
         let (socket, mut old_peer) = UnixStream::pair()?;
-        let mut socket = OwnedFd::from(socket);
+        let mut socket = high_fd(socket, 150)?;
         let raw = socket.as_raw_fd();
         unsafe { poller.add(raw, Event::readable(1), PollMode::Oneshot)? };
         old_peer.write_all(b"ready")?;
