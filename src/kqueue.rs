@@ -764,7 +764,7 @@ mod notify {
         /// Reregister this notification pipe in the `Poller`.
         pub(super) fn reregister(&self, poller: &Poller) -> io::Result<()> {
             // Clear out the notification.
-            while (&self.read_stream).read(&mut [0; 64]).is_ok() {}
+            while matches!((&self.read_stream).read(&mut [0; 64]), Ok(1..)) {}
 
             // Reregister the read end of this pipe.
             poller.modify(
