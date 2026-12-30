@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::num::NonZeroI32;
-use std::os::unix::io::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -62,21 +62,29 @@ fn notify_and_modify_do_not_allocate() -> io::Result<()> {
     poller.delete(&sock)
 }
 
+/// STATEMENT: A descriptor whose `add` failed is not left registered.
+///
+/// HOW:
+/// - Add a descriptor number that is not open twice; expect `EBADF` both times, not
+///   `AlreadyExists`. Every kqueue rejects it, while OpenBSD and NetBSD accept a kqueue
+///   that is added to itself.
+/// - Open the number as a copy of a socket; expect that it can be added and deleted.
 #[test]
 fn failed_add_is_not_registered() -> io::Result<()> {
+    // Descriptors are assigned from the lowest free number, no other test gets this one.
+    const FD: libc::c_int = 100;
+
     let poller = Poller::new()?;
-    let other = Poller::new()?;
+    for _ in 0..2 {
+        let err = unsafe { poller.add(FD, Event::readable(1)) }.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
 
-    // a kqueue can't be added to itself
-    let fd = poller.as_raw_fd();
-    let err = unsafe { poller.add(fd, Event::readable(1)) }.unwrap_err();
-    assert_ne!(err.kind(), io::ErrorKind::AlreadyExists);
-    let retry = unsafe { poller.add(fd, Event::readable(1)) }.unwrap_err();
-    assert_eq!(retry.raw_os_error(), err.raw_os_error());
-
-    // the fd is still registrable with another poller
-    unsafe { other.add(fd, Event::readable(1))? };
-    other.delete(&poller)
+    let (sock, _peer) = UnixStream::pair()?;
+    assert_eq!(unsafe { libc::dup2(sock.as_raw_fd(), FD) }, FD);
+    let copy = unsafe { OwnedFd::from_raw_fd(FD) };
+    unsafe { poller.add(&copy, Event::readable(1))? };
+    poller.delete(&copy)
 }
 
 #[test]

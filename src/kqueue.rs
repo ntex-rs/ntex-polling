@@ -965,20 +965,32 @@ mod tests {
         Ok(())
     }
 
+    /// STATEMENT: The buffers that a burst of deferred changes grew are shrunk again by quiet
+    /// waits.
+    ///
+    /// HOW:
+    /// - Queue a deferred change for one socket and repeat it 4096 times in the pending list.
+    ///   As many real sockets would exceed the open file limit of some systems.
+    /// - Wait once and confirm that `Events` grew to hold a result for every change.
+    /// - Wait twice more without changes, so both alternating change buffers are visited.
+    /// - Check that the change buffers, the index and `Events` are back to their small size.
     #[test]
     fn deferred_burst_capacity_is_reclaimed_when_idle() -> io::Result<()> {
+        const BURST: usize = 4096;
+
         let poller = Poller::new()?;
-        let sockets = (0..4096)
-            .map(|_| UnixStream::pair())
-            .collect::<io::Result<Vec<_>>>()?;
+        let (socket, _peer) = UnixStream::pair()?;
         let mut events = Events::with_capacity(1024);
-        for (key, (socket, _)) in sockets.iter().enumerate() {
-            unsafe { poller.add(socket.as_raw_fd(), Event::none(key), PollMode::Oneshot)? };
-            poller.modify_deferred(socket.as_fd(), Event::none(key), PollMode::Oneshot)?;
+        unsafe { poller.add(socket.as_raw_fd(), Event::none(0), PollMode::Oneshot)? };
+        poller.modify_deferred(socket.as_fd(), Event::none(0), PollMode::Oneshot)?;
+        {
+            let mut pending = poller.pending.borrow_mut();
+            pending.changes.0 = pending.changes.0.repeat(BURST);
+            pending.index.reserve(BURST);
         }
         poller.wait_deadline(&mut events, Some(Instant::now()))?;
         assert!(events.iter().next().is_none());
-        assert!(events.capacity() >= 8192);
+        assert!(events.capacity() >= 2 * BURST);
         // Both alternating change buffers have been through a quiet wait.
         for _ in 0..2 {
             poller.wait_deadline(&mut events, Some(Instant::now()))?;
@@ -987,9 +999,7 @@ mod tests {
         assert!(poller.submit.borrow().0.capacity() <= 1024);
         assert!(poller.pending.borrow().index.capacity() <= 2048);
         assert_eq!(events.capacity(), 1024);
-        for (socket, _) in &sockets {
-            poller.delete(socket.as_fd())?;
-        }
+        poller.delete(socket.as_fd())?;
         Ok(())
     }
 }
