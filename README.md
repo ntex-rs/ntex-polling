@@ -1,13 +1,13 @@
 # polling
 
-[![Build](https://github.com/smol-rs/polling/actions/workflows/ci.yml/badge.svg)](
-https://github.com/smol-rs/polling/actions)
+[![Build](https://github.com/ntex-rs/ntex-polling/actions/workflows/ci.yml/badge.svg)](
+https://github.com/ntex-rs/ntex-polling/actions)
 [![License](https://img.shields.io/badge/license-Apache--2.0_OR_MIT-blue.svg)](
-https://github.com/smol-rs/polling)
-[![Cargo](https://img.shields.io/crates/v/polling.svg)](
-https://crates.io/crates/polling)
-[![Documentation](https://docs.rs/polling/badge.svg)](
-https://docs.rs/polling)
+https://github.com/ntex-rs/ntex-polling)
+[![Cargo](https://img.shields.io/crates/v/ntex-polling.svg)](
+https://crates.io/crates/ntex-polling)
+[![Documentation](https://docs.rs/ntex-polling/badge.svg)](
+https://docs.rs/ntex-polling)
 
 Portable interface to epoll, kqueue, event ports, and IOCP.
 
@@ -26,7 +26,7 @@ systems. See the documentation of the [`PollMode`] type for more information.
 
 Only one thread can be waiting for I/O events at a time.
 
-[`PollMode`]: https://docs.rs/polling/latest/polling/enum.PollMode.html
+[`PollMode`]: https://docs.rs/ntex-polling/latest/ntex_polling/enum.PollMode.html
 
 ## Examples
 
