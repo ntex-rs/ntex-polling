@@ -168,9 +168,13 @@ jobs:
             version: '14.5'
           - os: netbsd
             version: '11.1'
+          # With more than one CPU, `connect` and `accept` can miss their wakeup and hang.
+          # Fixed after 8.0: https://github.com/openbsd/src/commit/5ad349437755
           - os: openbsd
             version: '8.0'
+            cpu_count: 1
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: cross-platform-actions/action@v1
@@ -179,6 +183,7 @@ jobs:
           operating_system: ${{ matrix.os }}
           architecture: x86_64
           version: ${{ matrix.version }}
+          cpu_count: ${{ matrix.cpu_count }}
           shell: bash
           sync_files: runner-to-vm
           run: |
